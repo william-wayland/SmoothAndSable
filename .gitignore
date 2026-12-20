@@ -1,0 +1,8 @@
+# Allow-list: ignore everything, then opt in only our own source files.
+# This keeps game assets (backup/*.bundle, extracted data) and the vendored
+# UnityPy library (lib/) out of the repository.
+*
+!.gitignore
+!smooth_anims.py
+!requirements.txt
+!README.md
