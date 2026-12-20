@@ -15,7 +15,8 @@ game's Addressables asset bundles. Original key poses are preserved exactly;
 only the in-between (held) samples change.
 
 What is touched:
-  * Only the *dense* sample block of AnimationClips.
+  * The dense sample block of AnimationClips, and streamed (keyframed) curves
+    that are keyed on every frame (e.g. the climbing clips).
   * Only pose curves: humanoid muscle/body curves and Transform
     position/rotation/scale/euler curves.
   * Only runs of identical samples no longer than --max-hold frames
@@ -23,8 +24,8 @@ What is touched:
 
 What is never touched:
   * Animator parameter curves (gameplay logic, e.g. the foot-phase curve that
-    drives footsteps), material/visibility/blendshape/script curves, and the
-    streamed (keyframed) block.
+    drives footsteps), material/visibility/blendshape/script curves, and
+    sparsely keyed streamed curves.
 
 Usage:
   python3 smooth_anims.py report      # show what would change, write nothing
@@ -43,6 +44,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -213,11 +215,23 @@ def smooth_curve(v, keys, spans, loop):
     return out
 
 
-def process_clip(tt, max_hold):
-    """Smooth one AnimationClip typetree in place. Returns number of curves changed."""
+def clip_parts(tt):
     mc = tt["m_MuscleClip"]
     clip = mc["m_Clip"]
-    clip = clip.get("data", clip)
+    return mc, clip.get("data", clip)
+
+
+def is_stop_motion(curves, end, max_hold):
+    """Clip-level gate: enough frames sit inside short shared holds."""
+    found = find_keys(curves, end, max_hold)
+    if found is None:
+        return False
+    held = sum(b - a - 1 for a, b in found[1])
+    return held >= MIN_HELD_SHARE * end
+
+
+def process_dense(tt, max_hold):
+    mc, clip = clip_parts(tt)
     dense = clip["m_DenseClip"]
     fc, cc = dense["m_FrameCount"], dense["m_CurveCount"]
     if cc == 0 or fc < 3:
@@ -233,11 +247,7 @@ def process_clip(tt, max_hold):
     if not pose_idx:
         return 0
     curves = {c: [arr[f * cc + c] for f in range(fc)] for c in pose_idx}
-    found = find_keys(list(curves.values()), end, max_hold)
-    if found is None:
-        return 0
-    held = sum(b - a - 1 for a, b in found[1])
-    if held < MIN_HELD_SHARE * end:
+    if not is_stop_motion(list(curves.values()), end, max_hold):
         return 0  # not a stop-motion clip (or only incidental pauses): leave it alone
 
     changed = set()
@@ -261,6 +271,104 @@ def process_clip(tt, max_hold):
                 for i, x in zip(q, comps):
                     arr[f * cc + i] = x / n
     return len(changed)
+
+
+# --- streamed (keyframed) block ------------------------------------------- #
+def _u2f(u):
+    return struct.unpack("<f", struct.pack("<I", u & 0xFFFFFFFF))[0]
+
+
+def _f2u(f):
+    return struct.unpack("<I", struct.pack("<f", f))[0]
+
+
+def decode_streamed(words):
+    """Return {curve: [(time, word_offset_of_coeffs)]} in time order.
+
+    Layout: repeated [time:f32, count:u32, count x (curveIndex:u32, a, b, c, d:f32)],
+    where a..d are the cubic coefficients of the segment starting at that key:
+    value(t) = ((a*x + b)*x + c)*x + d,  x = t - keyTime.
+    """
+    per = {}
+    i = 0
+    while i + 1 < len(words):
+        t = _u2f(words[i])
+        n = words[i + 1]
+        i += 2
+        for _ in range(n):
+            per.setdefault(words[i], []).append((t, i + 1))
+            i += 5
+    return per
+
+
+def process_streamed(tt, max_hold):
+    mc, clip = clip_parts(tt)
+    sc = clip["m_StreamedClip"]
+    words = sc["data"]
+    ns = sc["curveCount"]
+    if ns == 0 or len(words) <= 2:
+        return 0
+    rate = tt.get("m_SampleRate") or 30.0
+    t0 = mc.get("m_StartTime", 0.0)
+    end = int(round((mc.get("m_StopTime", 0.0) - t0) * rate))
+    if end < 3:
+        return 0
+    loop = bool(mc.get("m_LoopTime"))
+
+    pose = []
+    for b in tt["m_ClipBindingConstant"]["genericBindings"]:
+        pose += [is_pose_binding(b)] * binding_dim(b)
+
+    # Only curves keyed on exactly every frame 0..end can be rewritten safely.
+    per = decode_streamed(words)
+    eligible = {}
+    for idx, keys in per.items():
+        if idx >= ns or idx >= len(pose) or not pose[idx]:
+            continue
+        real = [(t, off) for t, off in keys if abs(t) < 1e30]
+        frames = [(t - t0) * rate for t, _ in real]
+        if len(real) < end + 1 or any(abs(fr - k) > 1e-3 for k, fr in enumerate(frames[:end + 1])):
+            continue
+        eligible[idx] = [off for _, off in real]
+    if not eligible:
+        return 0
+
+    values = {idx: [_u2f(words[offs[f] + 3]) for f in range(end + 1)] for idx, offs in eligible.items()}
+    if not is_stop_motion(list(values.values()), end, max_hold):
+        return 0
+
+    changed = 0
+    for idx, offs in eligible.items():
+        v = values[idx]
+        ck = curve_keys(v, end, max_hold)
+        if ck is None:
+            continue
+        nv = smooth_curve(v, ck[0], ck[1], loop)
+        # slopes per frame (central differences of the smoothed samples), C1 across keys
+        m = [0.0] * (end + 1)
+        for f in range(end + 1):
+            if 0 < f < end:
+                m[f] = (nv[f + 1] - nv[f - 1]) / 2.0
+            elif f == 0:
+                m[f] = nv[1] - nv[0]
+            else:
+                m[f] = nv[end] - nv[end - 1]
+        h = 1.0 / rate
+        for f in range(end):  # segment f -> f+1; the last key's segment is left as-is
+            y0, y1 = nv[f], nv[f + 1]
+            m0, m1 = m[f] * rate, m[f + 1] * rate  # per-second slopes
+            delta = (y1 - y0) / h
+            a = (m0 + m1 - 2 * delta) / (h * h)
+            b = (3 * delta - 2 * m0 - m1) / h
+            o = offs[f]
+            words[o:o + 4] = [_f2u(a), _f2u(b), _f2u(m0), _f2u(y0)]
+        changed += 1
+    return changed
+
+
+def process_clip(tt, max_hold):
+    """Smooth one AnimationClip typetree in place. Returns number of curves changed."""
+    return process_dense(tt, max_hold) + process_streamed(tt, max_hold)
 
 
 # --------------------------------------------------------------------------- #
@@ -293,7 +401,7 @@ def candidate_bundles(bundle_dir):
     return sorted(f for f in os.listdir(bundle_dir) if BUNDLE_PATTERN.match(f))
 
 
-def patch_bundle(src_path, max_hold, include, verbose):
+def patch_bundle(src_path, max_hold, include, verbose, exclude=None):
     """Load bundle at src_path, smooth clips. Returns (env or None, [(clip, curves)])."""
     env = UnityPy.load(src_path)
     hits = []
@@ -303,6 +411,8 @@ def patch_bundle(src_path, max_hold, include, verbose):
         tt = obj.read_typetree()
         name = tt.get("m_Name", "?")
         if include and not include.search(name):
+            continue
+        if exclude and exclude.search(name):
             continue
         n = process_clip(tt, max_hold)
         if n:
@@ -317,7 +427,7 @@ def cmd_report(args, bundle_dir):
     total = 0
     for f in candidate_bundles(bundle_dir):
         src = os.path.join(BACKUP_DIR, f) if os.path.exists(os.path.join(BACKUP_DIR, f)) else os.path.join(bundle_dir, f)
-        _, hits = patch_bundle(src, args.max_hold, args.include, verbose=False)
+        _, hits = patch_bundle(src, args.max_hold, args.include, verbose=False, exclude=args.exclude)
         if hits:
             print(f"{f}: {len(hits)} clip(s)")
             for name, n in hits:
@@ -344,7 +454,7 @@ def cmd_patch(args, bundle_dir):
             source = live  # fresh install or game update: current file is the original
             entry = None
 
-        env, hits = patch_bundle(source, args.max_hold, args.include, verbose=False)
+        env, hits = patch_bundle(source, args.max_hold, args.include, verbose=False, exclude=args.exclude)
         if not hits:
             if entry is not None and source == backup:
                 # patched earlier, but nothing to change with the current options: revert it
@@ -421,6 +531,8 @@ def main():
                     help="longest run of identical samples treated as a stop-motion hold (default 4)")
     ap.add_argument("--include", type=re.compile, default=None,
                     help="only smooth clips whose name matches this regex (e.g. 'sable_rig|Sable')")
+    ap.add_argument("--exclude", type=re.compile, default=None,
+                    help="skip clips whose name matches this regex (e.g. 'beetle|fish|swim|bird')")
     args = ap.parse_args()
 
     bundle_dir = os.path.join(args.game, BUNDLE_SUBDIR)
