@@ -16,7 +16,8 @@ only the in-between (held) samples change.
 
 What is touched:
   * The dense sample block of AnimationClips, and streamed (keyframed) curves
-    that are keyed on every frame (e.g. the climbing clips).
+    that are keyed on every frame (e.g. the climbing clips) - including curves
+    with stepped tangents that snap between keys (e.g. the sprint).
   * Only pose curves: humanoid muscle/body curves and Transform
     position/rotation/scale/euler curves.
   * Only runs of identical samples no longer than --max-hold frames
@@ -301,6 +302,15 @@ def decode_streamed(words):
     return per
 
 
+def frame_slopes(nv, loop):
+    """Monotone (PCHIP) slope per frame for a per-frame sample sequence, in units/frame."""
+    end = len(nv) - 1
+    xs = [float(f) for f in range(end + 1)]
+    if loop and end >= 2 and abs(nv[end] - nv[0]) < 1e-3 * (1 + abs(nv[0])):
+        return pchip_slopes([-1.0] + xs + [end + 1.0], [nv[end - 1]] + list(nv) + [nv[1]])[1:-1]
+    return pchip_slopes(xs, list(nv))
+
+
 def process_streamed(tt, max_hold):
     mc, clip = clip_parts(tt)
     sc = clip["m_StreamedClip"]
@@ -334,25 +344,33 @@ def process_streamed(tt, max_hold):
         return 0
 
     values = {idx: [_u2f(words[offs[f] + 3]) for f in range(end + 1)] for idx, offs in eligible.items()}
-    if not is_stop_motion(list(values.values()), end, max_hold):
+
+    # Stepped tangents: every segment flat (a=b=c=0), so Unity snaps from key to key
+    # instead of blending - the pose only updates at the clip's sample rate.
+    stepped = set()
+    for idx, offs in eligible.items():
+        v = values[idx]
+        jumps = flat_jumps = 0
+        for f in range(end):
+            if abs(v[f + 1] - v[f]) > MIN_STEP:
+                jumps += 1
+                if all(abs(_u2f(x)) < 1e-12 for x in words[offs[f]:offs[f] + 3]):
+                    flat_jumps += 1
+        if jumps and flat_jumps >= 0.5 * jumps:
+            stepped.add(idx)
+
+    held_clip = is_stop_motion(list(values.values()), end, max_hold)
+    if not held_clip and not stepped:
         return 0
 
     changed = 0
     for idx, offs in eligible.items():
         v = values[idx]
-        ck = curve_keys(v, end, max_hold)
-        if ck is None:
+        ck = curve_keys(v, end, max_hold) if held_clip else None
+        if ck is None and idx not in stepped:
             continue
-        nv = smooth_curve(v, ck[0], ck[1], loop)
-        # slopes per frame (central differences of the smoothed samples), C1 across keys
-        m = [0.0] * (end + 1)
-        for f in range(end + 1):
-            if 0 < f < end:
-                m[f] = (nv[f + 1] - nv[f - 1]) / 2.0
-            elif f == 0:
-                m[f] = nv[1] - nv[0]
-            else:
-                m[f] = nv[end] - nv[end - 1]
+        nv = smooth_curve(v, ck[0], ck[1], loop) if ck else list(v)
+        m = frame_slopes(nv, loop)
         h = 1.0 / rate
         for f in range(end):  # segment f -> f+1; the last key's segment is left as-is
             y0, y1 = nv[f], nv[f + 1]
