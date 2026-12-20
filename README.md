@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> This was entirely written by AI. I've looked over the code, but it's slop through-and-through. 
+
 # Sable – Smooth Character Animations
 
 Sable's characters animate in a stop-motion style: many clips hold each bone pose
