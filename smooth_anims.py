@@ -415,8 +415,19 @@ def save_manifest(m):
     os.replace(tmp, MANIFEST)
 
 
-def candidate_bundles(bundle_dir):
-    return sorted(f for f in os.listdir(bundle_dir) if BUNDLE_PATTERN.match(f))
+def find_targets(game):
+    """{key: live path} for every file that can hold character AnimationClips.
+
+    Keys are the file names (also used for backups and the manifest).
+    data.unity3d is the player's core data: its resources.assets holds separate
+    copies of many clips (e.g. the gestures shown in the clothing-menu preview).
+    """
+    bundle_dir = os.path.join(game, BUNDLE_SUBDIR)
+    targets = {f: os.path.join(bundle_dir, f) for f in sorted(os.listdir(bundle_dir)) if BUNDLE_PATTERN.match(f)}
+    core = os.path.join(game, "Sable_Data", "data.unity3d")
+    if os.path.exists(core):
+        targets["data.unity3d"] = core
+    return targets
 
 
 def patch_bundle(src_path, max_hold, include, verbose, exclude=None):
@@ -441,10 +452,10 @@ def patch_bundle(src_path, max_hold, include, verbose, exclude=None):
     return (env if hits else None), hits
 
 
-def cmd_report(args, bundle_dir):
+def cmd_report(args, targets):
     total = 0
-    for f in candidate_bundles(bundle_dir):
-        src = os.path.join(BACKUP_DIR, f) if os.path.exists(os.path.join(BACKUP_DIR, f)) else os.path.join(bundle_dir, f)
+    for f, live in targets.items():
+        src = os.path.join(BACKUP_DIR, f) if os.path.exists(os.path.join(BACKUP_DIR, f)) else live
         _, hits = patch_bundle(src, args.max_hold, args.include, verbose=False, exclude=args.exclude)
         if hits:
             print(f"{f}: {len(hits)} clip(s)")
@@ -454,12 +465,11 @@ def cmd_report(args, bundle_dir):
     print(f"\n{total} clip(s) would be smoothed. Nothing was written.")
 
 
-def cmd_patch(args, bundle_dir):
+def cmd_patch(args, targets):
     manifest = load_manifest()
     os.makedirs(BACKUP_DIR, exist_ok=True)
     total = 0
-    for f in candidate_bundles(bundle_dir):
-        live = os.path.join(bundle_dir, f)
+    for f, live in targets.items():
         backup = os.path.join(BACKUP_DIR, f)
         entry = manifest.get(f)
         live_hash = sha256(live)
@@ -506,13 +516,16 @@ def cmd_patch(args, bundle_dir):
     print(f"\nDone. {total} clip(s) smoothed. Originals are in {BACKUP_DIR}")
 
 
-def cmd_restore(args, bundle_dir):
+def cmd_restore(args, targets):
     manifest = load_manifest()
     if not manifest:
         print("Nothing to restore.")
         return
     for f, entry in list(manifest.items()):
-        live = os.path.join(bundle_dir, f)
+        live = targets.get(f)
+        if live is None:
+            print(f"{f}: no longer present in the game folder, skipped")
+            continue
         backup = os.path.join(BACKUP_DIR, f)
         if not os.path.exists(backup):
             print(f"{f}: backup missing, skipped")
@@ -529,14 +542,14 @@ def cmd_restore(args, bundle_dir):
     print("Restore complete.")
 
 
-def cmd_status(args, bundle_dir):
+def cmd_status(args, targets):
     manifest = load_manifest()
     if not manifest:
         print("Not patched.")
         return
     for f, entry in manifest.items():
-        live = os.path.join(bundle_dir, f)
-        h = sha256(live) if os.path.exists(live) else None
+        live = targets.get(f)
+        h = sha256(live) if live and os.path.exists(live) else None
         state = {entry.get("patched"): "patched", entry.get("original"): "ORIGINAL (re-run patch)"}.get(h, "unknown (game updated? re-run patch)")
         print(f"{state:40} {f}")
 
@@ -556,7 +569,8 @@ def main():
     bundle_dir = os.path.join(args.game, BUNDLE_SUBDIR)
     if not os.path.isdir(bundle_dir):
         sys.exit(f"Bundle folder not found: {bundle_dir}")
-    {"report": cmd_report, "patch": cmd_patch, "restore": cmd_restore, "status": cmd_status}[args.command](args, bundle_dir)
+    targets = find_targets(args.game)
+    {"report": cmd_report, "patch": cmd_patch, "restore": cmd_restore, "status": cmd_status}[args.command](args, targets)
 
 
 if __name__ == "__main__":

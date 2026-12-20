@@ -9,6 +9,9 @@ The holds are baked into the animation data, not enforced by code.
 
 This tool re-interpolates the held frames (monotone cubic through the original key
 poses) and patches the game's Addressables bundles in place, keeping backups.
+Patched files: the Addressables bundles under `StreamingAssets/aa/` and
+`Sable_Data/data.unity3d`, whose built-in resources hold separate copies of many
+clips (e.g. the gestures in the clothing-menu preview).
 Both Unity clip storage formats are handled: dense samples and per-frame
 keyframed (streamed) curves, which is how e.g. the climbing clips are stored.
 
